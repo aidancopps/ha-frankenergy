@@ -230,5 +230,11 @@ class FrankEnergyApi:
                     _LOGGER.warning("Fetched consumption successfully but there was no data")
                 return data
             else:
-                _LOGGER.error("Could not fetch consumption")
+                error_body = await response.text(errors="replace")
+                _LOGGER.error(
+                    "Could not fetch consumption: HTTP %s %s; response body: %.1000s",
+                    response.status,
+                    response.reason,
+                    error_body or "<empty>",
+                )
                 return None
