@@ -7,6 +7,7 @@ from typing import Any
 from collections.abc import Mapping
 import json
 from urllib.parse import parse_qs
+from uuid import uuid4
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ class FrankEnergyApi:
         self._client_id = "9b63be56-54d0-4706-bfb5-69707d4f4f89"
         self._redirect_uri = 'eol://oauth/redirect'
         self._url_token_base = "https://auth.energyonline.co.nz/auth.energyonline.co.nz"
-        self._url_data_base = "https://mobile-api.energyonline.co.nz"
+        self._url_data_base = "https://web-api.energyonline.co.nz"
         self._p = "B2C_1A_signin"
 
         self._email = email
@@ -203,9 +204,11 @@ class FrankEnergyApi:
 
         headers = {
             "authorization": "Bearer " + self._token,
-            "brand-id": "GEOL",
-            "platform": "Android",
-            "mobile-build-number": "1"
+            "Brand-Id": "GEOL",
+            "Cache-Control": "no-cache,no-store,must-revalidate,max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "Accept": "application/json, text/plain, */*",
         }
 
         # Keep each request below the API's 120-item limit, then merge results
@@ -230,7 +233,15 @@ class FrankEnergyApi:
                     "intervalType": "HOURLY",
                 }
 
-                async with session.get(url, headers=headers, params=params) as response:
+                request_headers = {
+                    **headers,
+                    "Correlation-ID": str(uuid4()),
+                }
+                async with session.post(
+                    url,
+                    headers=request_headers,
+                    json=params,
+                ) as response:
                     if response.status != 200:
                         error_body = await response.text(errors="replace")
                         _LOGGER.error(
