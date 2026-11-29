@@ -20,6 +20,7 @@ from .const import DOMAIN, SENSOR_NAME
 _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(hours=1)
+STATISTICS_LOOKBACK = 1000
 
 
 async def async_setup_entry(
@@ -138,12 +139,22 @@ class FrankEnergyUsageSensor(SensorEntity):
 
         # Fetch previous sum totals to continue from
         previous_consumption_sensor_data = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics, self.hass, 200, self._consumption_sensor_id, True, {"sum"}
+            get_last_statistics,
+            self.hass,
+            STATISTICS_LOOKBACK,
+            self._consumption_sensor_id,
+            True,
+            {"sum"},
         )
         previous_consumption_stats = previous_consumption_sensor_data.get(self._consumption_sensor_id, [])
 
         previous_cost_stats_sensor_data = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics, self.hass, 200, self._cost_sensor_id, True, {"sum"}
+            get_last_statistics,
+            self.hass,
+            STATISTICS_LOOKBACK,
+            self._cost_sensor_id,
+            True,
+            {"sum"},
         )
         previous_cost_stats = previous_cost_stats_sensor_data.get(self._cost_sensor_id, [])
 

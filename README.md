@@ -4,7 +4,7 @@ View your energy usage from Frank Energy (NZ) in Home Assistant.
 
 ## Data
 
-Imports the last four days of hourly energy data & costs from Frank Energy.
+Imports the last 30 days of hourly energy data & costs from Frank Energy.
 
 ![Energy Usage PNG](/homeassistant-energy-graph.png "Energy Dashboard Reporting")
 

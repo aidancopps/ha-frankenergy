@@ -208,33 +208,71 @@ class FrankEnergyApi:
             "mobile-build-number": "1"
         }
 
-        # API only returns 120 usage items (starting from the from_date).
-        # If you want to query more than ~4 days of hourly data, at a time you need to split it into multiple requests
-        # or the the latest usage will not be returned.
+        # Keep each request below the API's 120-item limit, then merge results
+        # because date-only ranges can overlap at their boundaries.
         to_date = datetime.now()
-        from_date = to_date - timedelta(days=4)  # fetch 4 days worth of data
+        from_date = to_date - timedelta(days=30)
 
-        url = f"{
-            self._url_data_base}/v2/private/usage/electricity/site-usage"
-        params = {
-            'startDate': from_date.strftime("%Y-%m-%d"),
-            'endDate': to_date.strftime("%Y-%m-%d"),
-            'intervalType': "HOURLY"
-        }
+        url = f"{self._url_data_base}/v2/private/electricity/site-usage"
 
         jar = aiohttp.CookieJar(quote_cookie=False)
-        async with aiohttp.ClientSession(cookie_jar=jar) as session, session.get(url, headers=headers, params=params) as response:
-            if response.status == 200:
-                data = await response.json()
-                if not data:
-                    _LOGGER.warning("Fetched consumption successfully but there was no data")
-                return data
-            else:
-                error_body = await response.text(errors="replace")
-                _LOGGER.error(
-                    "Could not fetch consumption: HTTP %s %s; response body: %.1000s",
-                    response.status,
-                    response.reason,
-                    error_body or "<empty>",
-                )
-                return None
+        usage_by_start: dict[str, dict[str, Any]] = {}
+        first_response: dict[str, Any] | None = None
+        chunk_start = from_date
+        request_window = timedelta(days=3)
+
+        async with aiohttp.ClientSession(cookie_jar=jar) as session:
+            while chunk_start < to_date:
+                chunk_end = min(chunk_start + request_window, to_date)
+                params = {
+                    "startDate": chunk_start.strftime("%Y-%m-%d"),
+                    "endDate": chunk_end.strftime("%Y-%m-%d"),
+                    "intervalType": "HOURLY",
+                }
+
+                async with session.get(url, headers=headers, params=params) as response:
+                    if response.status != 200:
+                        error_body = await response.text(errors="replace")
+                        _LOGGER.error(
+                            "Could not fetch consumption: HTTP %s %s; response body: %.1000s",
+                            response.status,
+                            response.reason,
+                            error_body or "<empty>",
+                        )
+                        return None
+                    data = await response.json()
+
+                if data:
+                    if not isinstance(data, dict):
+                        _LOGGER.error(
+                            "Unexpected usage response type: %s",
+                            type(data).__name__,
+                        )
+                        return None
+                    usage = data.get("usage")
+                    if not isinstance(usage, list):
+                        _LOGGER.error("Invalid usage response: missing usage list")
+                        return None
+                    if first_response is None:
+                        first_response = data.copy()
+                    for entry in usage:
+                        if not isinstance(entry, dict) or not isinstance(
+                            entry.get("startDate"), str
+                        ):
+                            _LOGGER.error("Invalid usage entry in provider response")
+                            return None
+                        usage_by_start.setdefault(entry["startDate"], entry)
+
+                chunk_start = chunk_end
+
+        if first_response is None:
+            _LOGGER.warning("Fetched consumption successfully but there was no data")
+            return None
+
+        first_response["usage"] = sorted(
+            usage_by_start.values(),
+            key=lambda entry: datetime.fromisoformat(entry["startDate"]),
+        )
+        if not first_response["usage"]:
+            _LOGGER.warning("Fetched consumption successfully but there was no data")
+        return first_response
