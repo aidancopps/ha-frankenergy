@@ -141,7 +141,7 @@ class FrankEnergyApi:
 
     def _store_token_response(
         self, response_data: Mapping[str, Any], *, require_refresh_token: bool
-    ) -> None:
+    ) -> tuple[float, float | None]:
         """Store returned tokens without exposing them in logs."""
         access_token = response_data.get("access_token")
         if not isinstance(access_token, str) or not access_token:
@@ -176,9 +176,11 @@ class FrankEnergyApi:
             self._refresh_token = refresh_token
             if refresh_lifetime is not None:
                 self._refresh_token_expires_at = monotonic() + refresh_lifetime
+        return access_lifetime, refresh_lifetime
 
     async def get_refresh_token(self) -> None:
         """Sign in with the configured credentials and obtain OAuth tokens."""
+        _LOGGER.debug("Starting Frank Energy credential sign-in")
         jar = aiohttp.CookieJar(quote_cookie=False)
         async with aiohttp.ClientSession(
             cookie_jar=jar, timeout=_REQUEST_TIMEOUT
@@ -194,8 +196,12 @@ class FrankEnergyApi:
                 "redirect_uri": self._redirect_uri,
             }
 
+            _LOGGER.debug("Requesting Frank Energy sign-in page")
             async with session.get(url, params=params) as response:
                 _raise_http_error(response, "Authorization request")
+                _LOGGER.debug(
+                    "Received Frank Energy sign-in page (HTTP %s)", response.status
+                )
                 response_text = await response.text()
 
             settings = self.get_setting_json(response_text)
@@ -212,13 +218,19 @@ class FrankEnergyApi:
             params = {"tx": trans_id, "p": self._policy}
             payload = {"request_type": "RESPONSE", "email": self._email}
             headers = {"X-CSRF-TOKEN": csrf}
+            _LOGGER.debug("Submitting Frank Energy sign-in email step")
             async with session.post(
                 url, params=params, headers=headers, data=payload
             ) as response:
                 _raise_http_error(response, "Email validation", authentication=True)
+                _LOGGER.debug(
+                    "Frank Energy sign-in email step completed (HTTP %s)",
+                    response.status,
+                )
 
             url = f"{self._url_token_base}/{self._policy}/api/SelfAsserted/confirmed"
             params = {"csrf_token": csrf, "tx": trans_id, "p": self._policy}
+            _LOGGER.debug("Confirming Frank Energy sign-in challenge")
             async with session.get(url, params=params) as response:
                 _raise_http_error(response, "CSRF confirmation")
                 csrf_cookie = response.cookies.get("x-ms-cpim-csrf")
@@ -227,6 +239,7 @@ class FrankEnergyApi:
                         "Frank Energy did not return a CSRF cookie"
                     )
                 csrf = csrf_cookie.value
+                _LOGGER.debug("Frank Energy sign-in challenge confirmed")
 
             payload = {
                 "request_type": "RESPONSE",
@@ -236,6 +249,7 @@ class FrankEnergyApi:
             headers = {"X-CSRF-TOKEN": csrf}
             params = {"tx": trans_id, "p": self._policy}
             url = f"{self._url_token_base}/{self._policy}/SelfAsserted"
+            _LOGGER.debug("Submitting Frank Energy account credentials")
             async with session.post(
                 url,
                 params=params,
@@ -244,6 +258,10 @@ class FrankEnergyApi:
             ) as response:
                 _raise_http_error(
                     response, "Credential validation", authentication=True
+                )
+                _LOGGER.debug(
+                    "Frank Energy credential submission completed (HTTP %s)",
+                    response.status,
                 )
 
             url = (
@@ -256,12 +274,16 @@ class FrankEnergyApi:
                 "tx": trans_id,
                 "p": self._policy,
             }
+            _LOGGER.debug("Confirming Frank Energy sign-in")
             async with session.get(
                 url, params=params, allow_redirects=False
             ) as response:
                 _raise_http_error(response, "Sign-in confirmation")
                 authorization_code = _get_auth_code(
                     response.headers.get("Location", "")
+                )
+                _LOGGER.debug(
+                    "Frank Energy sign-in confirmed (HTTP %s)", response.status
                 )
 
             url = f"{self._url_token_base}/{self._policy}/oauth2/v2.0/token"
@@ -273,12 +295,28 @@ class FrankEnergyApi:
                 "redirect_uri": self._redirect_uri,
                 "code": authorization_code,
             }
+            _LOGGER.debug("Exchanging Frank Energy authorization code for tokens")
             async with session.get(url, params=params) as response:
                 _raise_http_error(response, "Token exchange", authentication=True)
                 response_data = await _async_response_json(response)
+                _LOGGER.debug(
+                    "Frank Energy token exchange completed (HTTP %s)",
+                    response.status,
+                )
 
-        self._store_token_response(response_data, require_refresh_token=True)
-        _LOGGER.debug("Frank Energy sign-in completed")
+        access_lifetime, refresh_lifetime = self._store_token_response(
+            response_data, require_refresh_token=True
+        )
+        if refresh_lifetime is None:
+            raise FrankEnergyAuthenticationError(
+                "Frank Energy did not return refresh token expiry information"
+            )
+        _LOGGER.debug(
+            "Frank Energy sign-in completed; access token expires in %.0f seconds "
+            "and refresh token in %.0f seconds",
+            access_lifetime,
+            refresh_lifetime,
+        )
 
     async def get_api_token(self) -> None:
         """Refresh the access token using the refresh token."""
@@ -294,6 +332,7 @@ class FrankEnergyApi:
             "refresh_token": self._refresh_token,
         }
         jar = aiohttp.CookieJar(quote_cookie=False)
+        _LOGGER.debug("Requesting a Frank Energy access-token refresh")
         async with aiohttp.ClientSession(
             cookie_jar=jar, timeout=_REQUEST_TIMEOUT
         ) as session:
@@ -303,8 +342,19 @@ class FrankEnergyApi:
             ) as response:
                 _raise_http_error(response, "Token refresh", authentication=True)
                 response_data = await _async_response_json(response)
+                _LOGGER.debug(
+                    "Frank Energy access-token refresh response received (HTTP %s)",
+                    response.status,
+                )
 
-        self._store_token_response(response_data, require_refresh_token=False)
+        access_lifetime, _ = self._store_token_response(
+            response_data, require_refresh_token=False
+        )
+        _LOGGER.debug(
+            "Frank Energy access-token refresh completed; access token expires in "
+            "%.0f seconds",
+            access_lifetime,
+        )
 
     async def _async_ensure_access_token(self) -> None:
         """Ensure a valid access token is available before making API requests."""
@@ -314,6 +364,10 @@ class FrankEnergyApi:
             or self._refresh_token_expires_at is None
             or self._refresh_token_expires_at <= refresh_threshold
         ):
+            _LOGGER.debug(
+                "Frank Energy refresh token is missing or expiring soon; "
+                "starting credential sign-in"
+            )
             await self.get_refresh_token()
             return
 
@@ -322,10 +376,20 @@ class FrankEnergyApi:
             or self._access_token_expires_at is None
             or self._access_token_expires_at <= refresh_threshold
         ):
+            _LOGGER.debug(
+                "Frank Energy access token is missing or expiring soon; "
+                "attempting refresh-token grant"
+            )
             try:
                 await self.get_api_token()
             except FrankEnergyAuthenticationError:
+                _LOGGER.debug(
+                    "Frank Energy refresh-token grant was rejected; "
+                    "falling back to credential sign-in"
+                )
                 await self.get_refresh_token()
+        else:
+            _LOGGER.debug("Frank Energy access token is still valid")
 
     async def get_data(self) -> dict[str, Any]:
         """Fetch and merge the last 30 days of hourly usage."""
@@ -342,22 +406,35 @@ class FrankEnergyApi:
 
         to_date = dt_util.now()
         from_date = to_date - timedelta(days=30)
+        request_start = from_date.date()
+        request_end = to_date.date()
+        _LOGGER.debug(
+            "Fetching Frank Energy hourly usage for %s through %s",
+            request_start,
+            request_end,
+        )
         url = f"{self._url_data_base}/v2/private/electricity/site-usage"
         usage_by_start: dict[str, dict[str, Any]] = {}
         first_response: dict[str, Any] | None = None
+        returned_record_count = 0
+        request_count = 0
 
         jar = aiohttp.CookieJar(quote_cookie=False)
         async with aiohttp.ClientSession(
             cookie_jar=jar, timeout=_REQUEST_TIMEOUT
         ) as session:
-            for chunk_start, chunk_end in _iter_date_windows(
-                from_date.date(), to_date.date()
-            ):
+            for chunk_start, chunk_end in _iter_date_windows(request_start, request_end):
                 params = {
                     "startDate": chunk_start.isoformat(),
                     "endDate": chunk_end.isoformat(),
                     "intervalType": "HOURLY",
                 }
+                request_count += 1
+                _LOGGER.debug(
+                    "Requesting Frank Energy usage window %s through %s",
+                    chunk_start,
+                    chunk_end,
+                )
                 request_headers = {**headers, "Correlation-ID": str(uuid4())}
                 async with session.post(
                     url,
@@ -380,6 +457,8 @@ class FrankEnergyApi:
                 if first_response is None:
                     first_response = data.copy()
 
+                window_first_start: datetime | None = None
+                window_last_start: datetime | None = None
                 for entry in usage:
                     if not isinstance(entry, dict):
                         raise FrankEnergyApiError(
@@ -410,13 +489,56 @@ class FrankEnergyApi:
                             raise FrankEnergyApiError(
                                 f"Frank Energy returned an invalid {field} value"
                             )
+                    if (
+                        window_first_start is None
+                        or parsed_start < window_first_start
+                    ):
+                        window_first_start = parsed_start
+                    if window_last_start is None or parsed_start > window_last_start:
+                        window_last_start = parsed_start
                     usage_by_start.setdefault(start_date, entry)
+                returned_record_count += len(usage)
+                if window_first_start is None or window_last_start is None:
+                    _LOGGER.debug(
+                        "Frank Energy returned no usage records for window %s through %s",
+                        chunk_start,
+                        chunk_end,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Frank Energy returned %d usage records for window %s through "
+                        "%s; data timestamps span %s through %s",
+                        len(usage),
+                        chunk_start,
+                        chunk_end,
+                        window_first_start.isoformat(),
+                        window_last_start.isoformat(),
+                    )
 
         if first_response is None:
+            _LOGGER.debug("Frank Energy usage request completed without any windows")
             return {"usage": []}
 
         first_response["usage"] = sorted(
             usage_by_start.values(),
             key=lambda entry: datetime.fromisoformat(entry["startDate"]),
         )
+        if first_response["usage"]:
+            first_start = first_response["usage"][0]["startDate"]
+            last_start = first_response["usage"][-1]["startDate"]
+            _LOGGER.debug(
+                "Frank Energy usage fetch completed: %d unique records spanning %s "
+                "through %s (%d overlapping records across %d requests)",
+                len(first_response["usage"]),
+                first_start,
+                last_start,
+                returned_record_count - len(first_response["usage"]),
+                request_count,
+            )
+        else:
+            _LOGGER.debug(
+                "Frank Energy returned no usage records for requested range %s through %s",
+                request_start,
+                request_end,
+            )
         return first_response

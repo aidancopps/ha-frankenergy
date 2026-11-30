@@ -96,6 +96,9 @@ class FrankEnergyStatisticsTests(unittest.IsolatedAsyncioTestCase):
                 "custom_components.frankenergy.statistics.async_add_external_statistics",
                 side_effect=capture_statistics,
             ),
+            self.assertLogs(
+                "custom_components.frankenergy.statistics", level="DEBUG"
+            ) as logs,
         ):
             await async_process_usage(
                 hass,
@@ -115,6 +118,10 @@ class FrankEnergyStatisticsTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
 
+        log_output = "\n".join(logs.output)
+        self.assertIn("Imported 2 Frank Energy hourly usage records", log_output)
+        self.assertIn("2026-11-01T11:00:00+00:00", log_output)
+        self.assertIn("2026-11-01T12:00:00+00:00", log_output)
         consumption_metadata, consumption = imported[CONSUMPTION_STATISTIC_ID]
         cost_metadata, costs = imported[COST_STATISTIC_ID]
         self.assertEqual([item["sum"] for item in consumption], [11, 13])

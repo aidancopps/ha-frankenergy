@@ -160,4 +160,9 @@ async def async_process_usage(hass: HomeAssistant, data: dict[str, Any]) -> None
 
     async_add_external_statistics(hass, consumption_metadata, consumption_statistics)
     async_add_external_statistics(hass, cost_metadata, cost_statistics)
-    _LOGGER.debug("Imported %d Frank Energy hourly usage records", len(parsed_usage))
+    _LOGGER.debug(
+        "Imported %d Frank Energy hourly usage records spanning %s through %s",
+        len(parsed_usage),
+        parsed_usage[0][0].isoformat(),
+        parsed_usage[-1][0].isoformat(),
+    )

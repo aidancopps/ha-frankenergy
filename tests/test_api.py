@@ -87,10 +87,61 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
         ):
             await api.get_api_token()
 
+    async def test_access_token_refresh_logs_process_without_tokens(self):
+        """Log token refresh progress without exposing token values."""
+        api = FrankEnergyApi("user@example.com", "password")
+        api._refresh_token = "secret-refresh-token"
+        session = _FakeSession(
+            [
+                _FakeResponse(
+                    {
+                        "access_token": "secret-access-token",
+                        "refresh_token": "rotated-refresh-token",
+                        "expires_in": 3600,
+                        "refresh_token_expires_in": 86400,
+                    }
+                )
+            ]
+        )
+
+        with (
+            patch(
+                "custom_components.frankenergy.api.aiohttp.ClientSession",
+                return_value=session,
+            ),
+            self.assertLogs("custom_components.frankenergy.api", level="DEBUG") as logs,
+        ):
+            await api.get_api_token()
+
+        log_output = "\n".join(logs.output)
+        self.assertIn("Requesting a Frank Energy access-token refresh", log_output)
+        self.assertIn("access-token refresh response received (HTTP 200)", log_output)
+        self.assertIn("access token expires in 3600 seconds", log_output)
+        self.assertNotIn("secret-refresh-token", log_output)
+        self.assertNotIn("secret-access-token", log_output)
+        self.assertNotIn("rotated-refresh-token", log_output)
+
+    async def test_missing_refresh_token_logs_credential_sign_in_fallback(self):
+        """Log the selected authentication path without exposing credentials."""
+        api = FrankEnergyApi("user@example.com", "password")
+        api.get_refresh_token = AsyncMock()
+
+        with self.assertLogs(
+            "custom_components.frankenergy.api", level="DEBUG"
+        ) as logs:
+            await api._async_ensure_access_token()
+
+        log_output = "\n".join(logs.output)
+        self.assertIn("starting credential sign-in", log_output)
+        self.assertNotIn("user@example.com", log_output)
+        self.assertNotIn("password", log_output)
+        api.get_refresh_token.assert_awaited_once()
+
     async def test_usage_fetch_merges_deduplicates_and_sorts(self):
         """Merge overlapping provider ranges into chronological unique records."""
         api = FrankEnergyApi("user@example.com", "password")
         api._async_ensure_access_token = AsyncMock()
+        api._token = "secret-access-token"
         start = datetime(2026, 11, 30, 12, tzinfo=timezone(timedelta(hours=13)))
         first = {
             "startDate": "2026-11-03T00:00:00+13:00",
@@ -124,9 +175,16 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
                 "custom_components.frankenergy.api.dt_util.now",
                 return_value=start,
             ),
+            self.assertLogs("custom_components.frankenergy.api", level="DEBUG") as logs,
         ):
             result = await api.get_data()
 
+        log_output = "\n".join(logs.output)
+        self.assertIn("Fetching Frank Energy hourly usage for 2026-10-31", log_output)
+        self.assertIn("data timestamps span 2026-11-01T00:00:00+13:00", log_output)
+        self.assertIn("3 unique records spanning", log_output)
+        self.assertIn("1 overlapping records across 10 requests", log_output)
+        self.assertNotIn("secret-access-token", log_output)
         self.assertEqual(len(session.calls), 10)
         self.assertEqual(
             [entry["startDate"] for entry in result["usage"]],
