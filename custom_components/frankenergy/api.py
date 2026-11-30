@@ -1,209 +1,338 @@
-"""Frank Energy API."""
+"""Frank Energy API client."""
+
+from collections.abc import Iterator, Mapping
+from datetime import date, datetime, timedelta
+import json
+import logging
+import math
+from time import monotonic
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import aiohttp
-import logging
-from datetime import datetime, timedelta
-from typing import Any
-from collections.abc import Mapping
-import json
-from urllib.parse import parse_qs
-from uuid import uuid4
+
+from homeassistant.util import dt as dt_util
 
 _LOGGER = logging.getLogger(__name__)
 
-logging.basicConfig()
-# logging.getLogger().setLevel(logging.DEBUG)
-requests_log = logging.getLogger("requests.packages.urllib3")
-requests_log.setLevel(logging.DEBUG)
-requests_log.propagate = True
+_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+_TOKEN_REFRESH_MARGIN = timedelta(minutes=5).total_seconds()
+_USAGE_REQUEST_WINDOW = timedelta(days=3)
+
+
+class FrankEnergyError(Exception):
+    """Base exception for Frank Energy errors."""
+
+
+class FrankEnergyAuthenticationError(FrankEnergyError):
+    """Authentication with Frank Energy failed."""
+
+
+class FrankEnergyApiError(FrankEnergyError):
+    """A Frank Energy API response was invalid or unsuccessful."""
+
+
+def _iter_date_windows(start: date, end: date) -> Iterator[tuple[date, date]]:
+    """Yield date-only API windows with a shared boundary between windows."""
+    chunk_start = start
+    while chunk_start < end:
+        chunk_end = min(
+            chunk_start + _USAGE_REQUEST_WINDOW,
+            end,
+        )
+        yield chunk_start, chunk_end
+        chunk_start = chunk_end
+
+
+def _get_auth_code(location: str) -> str:
+    """Extract the OAuth authorization code from the redirect location."""
+    query = parse_qs(urlsplit(location).query)
+    if "error" in query:
+        raise FrankEnergyAuthenticationError(
+            "Frank Energy rejected the supplied credentials"
+        )
+    if not (codes := query.get("code")):
+        raise FrankEnergyAuthenticationError(
+            "Frank Energy did not return an authorization code"
+        )
+    return codes[0]
+
+
+async def _async_response_json(
+    response: aiohttp.ClientResponse,
+) -> dict[str, Any]:
+    """Return a JSON object from a provider response."""
+    try:
+        response_data = await response.json()
+    except (aiohttp.ContentTypeError, json.JSONDecodeError) as err:
+        raise FrankEnergyApiError(
+            "Frank Energy returned an invalid JSON response"
+        ) from err
+    if not isinstance(response_data, dict):
+        raise FrankEnergyApiError("Frank Energy returned an invalid JSON object")
+    return response_data
+
+
+def _raise_http_error(
+    response: aiohttp.ClientResponse,
+    operation: str,
+    *,
+    authentication: bool = False,
+) -> None:
+    """Raise a sanitized error for unsuccessful provider responses."""
+    if response.status < 400:
+        return
+    error = (
+        FrankEnergyAuthenticationError
+        if authentication and response.status in (400, 401)
+        else FrankEnergyApiError
+    )
+    raise error(f"{operation} failed with HTTP {response.status}")
 
 
 class FrankEnergyApi:
-    """Define the Frank Energy API."""
+    """Client for Frank Energy authentication and usage endpoints."""
 
-    def __init__(self, email, password):
-        """Initialise the API."""
-        _LOGGER.debug("__init__", exc_info=True)
+    def __init__(self, email: str, password: str) -> None:
+        """Initialize the API client."""
         self._client_id = "9b63be56-54d0-4706-bfb5-69707d4f4f89"
-        self._redirect_uri = 'eol://oauth/redirect'
+        self._redirect_uri = "eol://oauth/redirect"
         self._url_token_base = "https://auth.energyonline.co.nz/auth.energyonline.co.nz"
         self._url_data_base = "https://web-api.energyonline.co.nz"
-        self._p = "B2C_1A_signin"
+        self._policy = "B2C_1A_signin"
 
         self._email = email
         self._password = password
+        self._token: str | None = None
+        self._refresh_token: str | None = None
+        self._access_token_expires_at: float | None = None
+        self._refresh_token_expires_at: float | None = None
 
-        self._accountNumber = None
-        self._token = None
-        self._refresh_token = None
-        self._refresh_token_expires_in = 0
-        self._access_token_expires_in = 0
-
-    def get_setting_json(self, page: str) -> Mapping[str, Any] | None:
-        """Get the settings from json result."""
+    @staticmethod
+    def get_setting_json(page: str) -> Mapping[str, Any] | None:
+        """Extract the provider's JSON settings from the authorization page."""
         for line in page.splitlines():
             if line.startswith("var SETTINGS = ") and line.endswith(";"):
-                # Remove the prefix and suffix to get valid JSON
-                json_string = line.removeprefix(
-                    "var SETTINGS = ").removesuffix(";")
-                return json.loads(json_string)
+                json_string = line.removeprefix("var SETTINGS = ").removesuffix(";")
+                try:
+                    settings = json.loads(json_string)
+                except json.JSONDecodeError as err:
+                    raise FrankEnergyAuthenticationError(
+                        "Frank Energy returned an invalid sign-in page"
+                    ) from err
+                return settings if isinstance(settings, dict) else None
         return None
 
-    async def get_refresh_token(self):
-        """Get the refresh token."""
-        _LOGGER.debug("API get_refresh_token", exc_info=True)
+    @staticmethod
+    def _lifetime(response_data: Mapping[str, Any], key: str) -> float:
+        """Read a positive token lifetime from an OAuth response."""
+        try:
+            lifetime = float(response_data[key])
+        except (KeyError, TypeError, ValueError) as err:
+            raise FrankEnergyAuthenticationError(
+                "Frank Energy returned incomplete token information"
+            ) from err
+        if not math.isfinite(lifetime) or lifetime <= 0:
+            raise FrankEnergyAuthenticationError(
+                "Frank Energy returned invalid token expiry information"
+            )
+        return lifetime
+
+    def _store_token_response(
+        self, response_data: Mapping[str, Any], *, require_refresh_token: bool
+    ) -> None:
+        """Store returned tokens without exposing them in logs."""
+        access_token = response_data.get("access_token")
+        if not isinstance(access_token, str) or not access_token:
+            raise FrankEnergyAuthenticationError(
+                "Frank Energy did not return an access token"
+            )
+
+        access_lifetime = self._lifetime(response_data, "expires_in")
+        refresh_token = response_data.get("refresh_token")
+        if require_refresh_token and (
+            not isinstance(refresh_token, str) or not refresh_token
+        ):
+            raise FrankEnergyAuthenticationError(
+                "Frank Energy did not return a refresh token"
+            )
+
+        refresh_lifetime: float | None = None
+        if isinstance(refresh_token, str) and refresh_token:
+            if "refresh_token_expires_in" in response_data:
+                refresh_lifetime = self._lifetime(
+                    response_data, "refresh_token_expires_in"
+                )
+            elif require_refresh_token:
+                raise FrankEnergyAuthenticationError(
+                    "Frank Energy did not return refresh token expiry information"
+                )
+
+        self._token = access_token
+        self._access_token_expires_at = monotonic() + access_lifetime
+
+        if isinstance(refresh_token, str) and refresh_token:
+            self._refresh_token = refresh_token
+            if refresh_lifetime is not None:
+                self._refresh_token_expires_at = monotonic() + refresh_lifetime
+
+    async def get_refresh_token(self) -> None:
+        """Sign in with the configured credentials and obtain OAuth tokens."""
         jar = aiohttp.CookieJar(quote_cookie=False)
-        async with aiohttp.ClientSession(cookie_jar=jar) as session:
+        async with aiohttp.ClientSession(
+            cookie_jar=jar, timeout=_REQUEST_TIMEOUT
+        ) as session:
             url = f"{self._url_token_base}/oauth2/v2.0/authorize"
-            scope = f'openid offline_access {self._client_id}'
+            scope = f"openid offline_access {self._client_id}"
             params = {
-                'p': self._p,
-                'client_id': self._client_id,
-                'response_type': 'code',
-                'response_mode': 'query',
-                'scope': scope,
-                'redirect_uri': self._redirect_uri,
+                "p": self._policy,
+                "client_id": self._client_id,
+                "response_type": "code",
+                "response_mode": "query",
+                "scope": scope,
+                "redirect_uri": self._redirect_uri,
             }
 
-            _LOGGER.debug("Step: 1", exc_info=True)
             async with session.get(url, params=params) as response:
+                _raise_http_error(response, "Authorization request")
                 response_text = await response.text()
 
-            settings_json = self.get_setting_json(response_text)
-            trans_id = settings_json.get("transId")
-            csrf = settings_json.get("csrf")
+            settings = self.get_setting_json(response_text)
+            if (
+                not settings
+                or not (trans_id := settings.get("transId"))
+                or not (csrf := settings.get("csrf"))
+            ):
+                raise FrankEnergyAuthenticationError(
+                    "Frank Energy returned an invalid sign-in page"
+                )
 
-            url = f"{
-                self._url_token_base}/{self._p}/SelfAsserted?tx={trans_id}&p={self._p}"
-            payload = {
-                "request_type": "RESPONSE",
-                "email": self._email,
-            }
-            headers = {
-                'X-CSRF-TOKEN': csrf,
-            }
-            _LOGGER.debug("Step: 2", exc_info=True)
-            async with session.post(url, headers=headers, data=payload) as response:
-                await response.text()
+            url = f"{self._url_token_base}/{self._policy}/SelfAsserted"
+            params = {"tx": trans_id, "p": self._policy}
+            payload = {"request_type": "RESPONSE", "email": self._email}
+            headers = {"X-CSRF-TOKEN": csrf}
+            async with session.post(
+                url, params=params, headers=headers, data=payload
+            ) as response:
+                _raise_http_error(response, "Email validation", authentication=True)
 
-            url = f"{self._url_token_base}/{self._p}/api/SelfAsserted/confirmed"
-            params = {
-                'csrf_token': csrf,
-                'tx': trans_id,
-                'p': self._p,
-            }
-            _LOGGER.debug("Step: 3", exc_info=True)
+            url = f"{self._url_token_base}/{self._policy}/api/SelfAsserted/confirmed"
+            params = {"csrf_token": csrf, "tx": trans_id, "p": self._policy}
             async with session.get(url, params=params) as response:
-                response_text = await response.text()
-                csrf_cookie = response.cookies.get('x-ms-cpim-csrf')
+                _raise_http_error(response, "CSRF confirmation")
+                csrf_cookie = response.cookies.get("x-ms-cpim-csrf")
                 if csrf_cookie is None:
-                    _LOGGER.error("CSRF cookie not found in step 3 response")
-                    raise RuntimeError("Missing CSRF cookie during login flow")
+                    raise FrankEnergyAuthenticationError(
+                        "Frank Energy did not return a CSRF cookie"
+                    )
                 csrf = csrf_cookie.value
 
             payload = {
                 "request_type": "RESPONSE",
                 "signInName": self._email,
-                "password": self._password
+                "password": self._password,
             }
+            headers = {"X-CSRF-TOKEN": csrf}
+            params = {"tx": trans_id, "p": self._policy}
+            url = f"{self._url_token_base}/{self._policy}/SelfAsserted"
+            async with session.post(
+                url,
+                params=params,
+                headers=headers,
+                data=payload,
+            ) as response:
+                _raise_http_error(
+                    response, "Credential validation", authentication=True
+                )
 
-            headers = {
-                'X-CSRF-TOKEN': csrf,
-            }
-
-            url = f"{
-                self._url_token_base}/{self._p}/SelfAsserted?tx={trans_id}&p={self._p}"
-            _LOGGER.debug("Step: 4", exc_info=True)
-            async with session.post(url, headers=headers, data=payload) as response:
-                await response.text()
-
-            url = f"{
-                self._url_token_base}/{self._p}/api/CombinedSigninAndSignup/confirmed"
+            url = (
+                f"{self._url_token_base}/{self._policy}/api/"
+                "CombinedSigninAndSignup/confirmed"
+            )
             params = {
-                'rememberMe': 'false',
-                'csrf_token': csrf,
-                'tx': trans_id,
-                'p': self._p
+                "rememberMe": "false",
+                "csrf_token": csrf,
+                "tx": trans_id,
+                "p": self._policy,
             }
-            headers = {}
-            _LOGGER.debug("Step: 5", exc_info=True)
-            async with session.get(url, headers=headers, params=params, allow_redirects=False) as response:
-                response.raise_for_status()
-                response_data = await response.text()
+            async with session.get(
+                url, params=params, allow_redirects=False
+            ) as response:
+                _raise_http_error(response, "Sign-in confirmation")
+                authorization_code = _get_auth_code(
+                    response.headers.get("Location", "")
+                )
 
-                location = response.headers.get('Location', '')
-                query_params = parse_qs(location.split('?', 1)[1])
-                if 'error' in query_params:
-                    error = query_params['error'][0]
-                    _LOGGER.error("Error in response: %s", error)
-                    error_description = query_params['error_description'][0]
-                    _LOGGER.error(
-                        "Error description in response: %s", error_description)
-
-            code = query_params['code'][0]
-            url = f"{self._url_token_base}/{self._p}/oauth2/v2.0/token"
+            url = f"{self._url_token_base}/{self._policy}/oauth2/v2.0/token"
             params = {
-                'p': self._p,
-                'grant_type': 'authorization_code',
-                'client_id': self._client_id,
-                'scope': scope,
-                'redirect_uri': self._redirect_uri,
-                'code': code,
+                "p": self._policy,
+                "grant_type": "authorization_code",
+                "client_id": self._client_id,
+                "scope": scope,
+                "redirect_uri": self._redirect_uri,
+                "code": authorization_code,
             }
+            async with session.get(url, params=params) as response:
+                _raise_http_error(response, "Token exchange", authentication=True)
+                response_data = await _async_response_json(response)
 
-            headers = {}
-            async with session.get(url, headers=headers, params=params) as response:
-                response_data = await response.json()
-                refresh_token = response_data.get('refresh_token')
-                access_token = response_data.get('access_token')
-                refresh_token_expires_in = response_data.get(
-                    'refresh_token_expires_in')
-                access_token_expires_in = response_data.get('expires_in')
+        self._store_token_response(response_data, require_refresh_token=True)
+        _LOGGER.debug("Frank Energy sign-in completed")
 
-            self._token = access_token
-            self._refresh_token = refresh_token
-            self._refresh_token_expires_in = refresh_token_expires_in
-            self._access_token_expires_in = access_token_expires_in
-            _LOGGER.debug(
-                f"Refresh token retrieved successfully. Token: {response_data}", exc_info=True)
+    async def get_api_token(self) -> None:
+        """Refresh the access token using the refresh token."""
+        if not self._refresh_token:
+            raise FrankEnergyAuthenticationError(
+                "Frank Energy refresh token is unavailable"
+            )
 
-    async def get_api_token(self):
-        """Get token from the Frank Energy API."""
         token_data = {
-            "p": self._p,
+            "p": self._policy,
             "grant_type": "refresh_token",
             "client_id": self._client_id,
             "refresh_token": self._refresh_token,
         }
-
         jar = aiohttp.CookieJar(quote_cookie=False)
-        async with aiohttp.ClientSession(cookie_jar=jar) as session:
-            url = f"{self._url_token_base}/oauth2/v2.0/token?p={self._p}"
-            async with session.post(url, data=token_data) as response:
-                if response.status == 200:
-                    jsonResult = await response.json()
-                    self._token = jsonResult["access_token"]
-                    _LOGGER.debug(f"Auth Token: {self._token}", exc_info=True)
-                else:
-                    _LOGGER.error(
-                        f"Failed to retrieve the token page. Response: {response}", exc_info=True)
+        async with aiohttp.ClientSession(
+            cookie_jar=jar, timeout=_REQUEST_TIMEOUT
+        ) as session:
+            url = f"{self._url_token_base}/oauth2/v2.0/token"
+            async with session.post(
+                url, params={"p": self._policy}, data=token_data
+            ) as response:
+                _raise_http_error(response, "Token refresh", authentication=True)
+                response_data = await _async_response_json(response)
 
-    async def get_data(self):
-        """Get data from the API."""
+        self._store_token_response(response_data, require_refresh_token=False)
 
-        access_token_threshold = timedelta(minutes=5).total_seconds()
-        if self._access_token_expires_in <= access_token_threshold:
-            _LOGGER.warning(f"Access token needs renewing. Expires in: {
-                    self._access_token_expires_in}", exc_info=True)
-        await self.get_api_token()
-
-        refresh_token_threshold = timedelta(minutes=5).total_seconds()
-        if self._refresh_token_expires_in <= refresh_token_threshold:
-            _LOGGER.warning("Refresh token needs renewing", exc_info=True)
+    async def _async_ensure_access_token(self) -> None:
+        """Ensure a valid access token is available before making API requests."""
+        refresh_threshold = monotonic() + _TOKEN_REFRESH_MARGIN
+        if (
+            not self._refresh_token
+            or self._refresh_token_expires_at is None
+            or self._refresh_token_expires_at <= refresh_threshold
+        ):
             await self.get_refresh_token()
+            return
+
+        if (
+            not self._token
+            or self._access_token_expires_at is None
+            or self._access_token_expires_at <= refresh_threshold
+        ):
+            try:
+                await self.get_api_token()
+            except FrankEnergyAuthenticationError:
+                await self.get_refresh_token()
+
+    async def get_data(self) -> dict[str, Any]:
+        """Fetch and merge the last 30 days of hourly usage."""
+        await self._async_ensure_access_token()
 
         headers = {
-            "authorization": "Bearer " + self._token,
+            "authorization": f"Bearer {self._token}",
             "Brand-Id": "GEOL",
             "Cache-Control": "no-cache,no-store,must-revalidate,max-age=0",
             "Pragma": "no-cache",
@@ -211,79 +340,83 @@ class FrankEnergyApi:
             "Accept": "application/json, text/plain, */*",
         }
 
-        # Keep each request below the API's 120-item limit, then merge results
-        # because date-only ranges can overlap at their boundaries.
-        to_date = datetime.now()
+        to_date = dt_util.now()
         from_date = to_date - timedelta(days=30)
-
         url = f"{self._url_data_base}/v2/private/electricity/site-usage"
-
-        jar = aiohttp.CookieJar(quote_cookie=False)
         usage_by_start: dict[str, dict[str, Any]] = {}
         first_response: dict[str, Any] | None = None
-        chunk_start = from_date
-        request_window = timedelta(days=3)
 
-        async with aiohttp.ClientSession(cookie_jar=jar) as session:
-            while chunk_start < to_date:
-                chunk_end = min(chunk_start + request_window, to_date)
+        jar = aiohttp.CookieJar(quote_cookie=False)
+        async with aiohttp.ClientSession(
+            cookie_jar=jar, timeout=_REQUEST_TIMEOUT
+        ) as session:
+            for chunk_start, chunk_end in _iter_date_windows(
+                from_date.date(), to_date.date()
+            ):
                 params = {
-                    "startDate": chunk_start.strftime("%Y-%m-%d"),
-                    "endDate": chunk_end.strftime("%Y-%m-%d"),
+                    "startDate": chunk_start.isoformat(),
+                    "endDate": chunk_end.isoformat(),
                     "intervalType": "HOURLY",
                 }
-
-                request_headers = {
-                    **headers,
-                    "Correlation-ID": str(uuid4()),
-                }
+                request_headers = {**headers, "Correlation-ID": str(uuid4())}
                 async with session.post(
                     url,
                     headers=request_headers,
                     json=params,
                 ) as response:
                     if response.status != 200:
-                        error_body = await response.text(errors="replace")
-                        _LOGGER.error(
-                            "Could not fetch consumption: HTTP %s %s; response body: %.1000s",
-                            response.status,
-                            response.reason,
-                            error_body or "<empty>",
+                        error_body = (await response.text(errors="replace"))[:1000]
+                        raise FrankEnergyApiError(
+                            f"Usage request failed with HTTP {response.status} "
+                            f"{response.reason}: {error_body or '<empty>'}"
                         )
-                        return None
-                    data = await response.json()
+                    data = await _async_response_json(response)
 
-                if data:
-                    if not isinstance(data, dict):
-                        _LOGGER.error(
-                            "Unexpected usage response type: %s",
-                            type(data).__name__,
+                usage = data.get("usage")
+                if not isinstance(usage, list):
+                    raise FrankEnergyApiError(
+                        "Frank Energy usage response did not contain a usage list"
+                    )
+                if first_response is None:
+                    first_response = data.copy()
+
+                for entry in usage:
+                    if not isinstance(entry, dict):
+                        raise FrankEnergyApiError(
+                            "Frank Energy returned an invalid usage entry"
                         )
-                        return None
-                    usage = data.get("usage")
-                    if not isinstance(usage, list):
-                        _LOGGER.error("Invalid usage response: missing usage list")
-                        return None
-                    if first_response is None:
-                        first_response = data.copy()
-                    for entry in usage:
-                        if not isinstance(entry, dict) or not isinstance(
-                            entry.get("startDate"), str
+                    start_date = entry.get("startDate")
+                    try:
+                        parsed_start = (
+                            datetime.fromisoformat(start_date)
+                            if isinstance(start_date, str)
+                            else None
+                        )
+                    except ValueError as err:
+                        raise FrankEnergyApiError(
+                            "Frank Energy returned an invalid usage timestamp"
+                        ) from err
+                    if parsed_start is None or parsed_start.tzinfo is None:
+                        raise FrankEnergyApiError(
+                            "Frank Energy returned an invalid usage timestamp"
+                        )
+                    for field in ("kw", "costNZD"):
+                        value = entry.get(field)
+                        if (
+                            isinstance(value, bool)
+                            or not isinstance(value, (int, float))
+                            or not math.isfinite(value)
                         ):
-                            _LOGGER.error("Invalid usage entry in provider response")
-                            return None
-                        usage_by_start.setdefault(entry["startDate"], entry)
-
-                chunk_start = chunk_end
+                            raise FrankEnergyApiError(
+                                f"Frank Energy returned an invalid {field} value"
+                            )
+                    usage_by_start.setdefault(start_date, entry)
 
         if first_response is None:
-            _LOGGER.warning("Fetched consumption successfully but there was no data")
-            return None
+            return {"usage": []}
 
         first_response["usage"] = sorted(
             usage_by_start.values(),
             key=lambda entry: datetime.fromisoformat(entry["startDate"]),
         )
-        if not first_response["usage"]:
-            _LOGGER.warning("Fetched consumption successfully but there was no data")
         return first_response
