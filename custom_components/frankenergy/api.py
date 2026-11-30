@@ -18,7 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 _TOKEN_REFRESH_MARGIN = timedelta(minutes=5).total_seconds()
-_USAGE_REQUEST_WINDOW = timedelta(days=3)
+_USAGE_REQUEST_WINDOW = timedelta(days=1)
 
 
 class FrankEnergyError(Exception):

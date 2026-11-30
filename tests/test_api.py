@@ -62,14 +62,14 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FrankEnergyAuthenticationError):
             _get_auth_code("eol://oauth/redirect")
 
-    def test_date_windows_are_bounded_and_share_boundaries(self):
-        """Keep date requests below the provider limit with deduplicable edges."""
+    def test_date_windows_are_single_day_and_share_boundaries(self):
+        """Request each provider date individually with shared boundaries."""
         windows = list(_iter_date_windows(date(2026, 10, 31), date(2026, 11, 30)))
 
-        self.assertEqual(len(windows), 10)
-        self.assertTrue(all((end - start).days <= 3 for start, end in windows))
+        self.assertEqual(len(windows), 30)
+        self.assertTrue(all((end - start).days == 1 for start, end in windows))
         self.assertTrue(
-            all(windows[index][1] == windows[index + 1][0] for index in range(9))
+            all(windows[index][1] == windows[index + 1][0] for index in range(29))
         )
 
     async def test_refresh_token_rejection_raises(self):
@@ -160,9 +160,10 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
             "costNZD": 0.2,
         }
         responses = [
-            _FakeResponse({"usage": [first, earlier]}),
-            _FakeResponse({"usage": [duplicate, middle]}),
-            *[_FakeResponse({"usage": []}) for _ in range(8)],
+            _FakeResponse({"usage": [earlier]}),
+            _FakeResponse({"usage": [middle]}),
+            _FakeResponse({"usage": [first, duplicate]}),
+            *[_FakeResponse({"usage": []}) for _ in range(27)],
         ]
         session = _FakeSession(responses)
 
@@ -183,9 +184,9 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Fetching Frank Energy hourly usage for 2026-10-31", log_output)
         self.assertIn("data timestamps span 2026-11-01T00:00:00+13:00", log_output)
         self.assertIn("3 unique records spanning", log_output)
-        self.assertIn("1 overlapping records across 10 requests", log_output)
+        self.assertIn("1 overlapping records across 30 requests", log_output)
         self.assertNotIn("secret-access-token", log_output)
-        self.assertEqual(len(session.calls), 10)
+        self.assertEqual(len(session.calls), 30)
         self.assertEqual(
             [entry["startDate"] for entry in result["usage"]],
             [
@@ -208,7 +209,7 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
                     date.fromisoformat(call[1]["json"]["endDate"])
                     - date.fromisoformat(call[1]["json"]["startDate"])
                 ).days
-                <= 3
+                == 1
                 for call in session.calls
             )
         )
