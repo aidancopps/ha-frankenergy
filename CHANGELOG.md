@@ -1,13 +1,5 @@
 # CHANGELOG
 
-## v3.1.0 (2027-01-02)
-
-### Improvements
-
-- Log complete usage readings for the three newest days at debug level, to help
-  identify how Frank Energy marks filled-in data
-  ([#169](https://github.com/aidancopps/ha-frankenergy/issues/169)).
-
 ## v3.0.0 (2026-11-30)
 
 ### Breaking change
