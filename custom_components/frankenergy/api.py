@@ -19,6 +19,7 @@ _LOGGER = logging.getLogger(__name__)
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 _TOKEN_REFRESH_MARGIN = timedelta(minutes=5).total_seconds()
 _USAGE_REQUEST_WINDOW = timedelta(days=1)
+_RAW_USAGE_LOG_PERIOD = timedelta(days=3)
 
 
 class FrankEnergyError(Exception):
@@ -43,6 +44,32 @@ def _iter_date_windows(start: date, end: date) -> Iterator[tuple[date, date]]:
         )
         yield chunk_start, chunk_end
         chunk_start = chunk_end
+
+
+def _log_raw_usage(
+    data: dict[str, Any], usage: list[Any], start: date, end: date
+) -> None:
+    """Log complete usage readings to show how provisional data is marked.
+
+    Response-level values are omitted, other than flags, because they may
+    identify the account.
+    """
+    if not _LOGGER.isEnabledFor(logging.DEBUG):
+        return
+    _LOGGER.debug(
+        "Raw Frank Energy response for window %s through %s: fields %s; flags %s",
+        start,
+        end,
+        sorted(data),
+        {key: value for key, value in data.items() if isinstance(value, bool)},
+    )
+    for entry in usage:
+        _LOGGER.debug(
+            "Raw Frank Energy reading for window %s through %s: %s",
+            start,
+            end,
+            json.dumps(entry, sort_keys=True, default=str),
+        )
 
 
 def _get_auth_code(location: str) -> str:
@@ -454,6 +481,8 @@ class FrankEnergyApi:
                     raise FrankEnergyApiError(
                         "Frank Energy usage response did not contain a usage list"
                     )
+                if chunk_end > request_end - _RAW_USAGE_LOG_PERIOD:
+                    _log_raw_usage(data, usage, chunk_start, chunk_end)
                 if first_response is None:
                     first_response = data.copy()
 

@@ -214,6 +214,53 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_raw_readings_are_logged_for_newest_days_only(self):
+        """Log every field of recent readings without account-level values."""
+        api = FrankEnergyApi("user@example.com", "password")
+        api._async_ensure_access_token = AsyncMock()
+        api._token = "secret-access-token"
+        now = datetime(2026, 11, 30, 12, tzinfo=timezone(timedelta(hours=13)))
+        responses = [
+            _FakeResponse(
+                {
+                    "accountNumber": "secret-account",
+                    "isComplete": False,
+                    "usage": [
+                        {
+                            "startDate": f"{start.isoformat()}T00:00:00+13:00",
+                            "kw": 1.0,
+                            "costNZD": 0.1,
+                            "extraField": f"marker-{start.isoformat()}",
+                        }
+                    ],
+                }
+            )
+            for start, _ in _iter_date_windows(date(2026, 10, 31), date(2026, 11, 30))
+        ]
+
+        with (
+            patch(
+                "custom_components.frankenergy.api.aiohttp.ClientSession",
+                return_value=_FakeSession(responses),
+            ),
+            patch(
+                "custom_components.frankenergy.api.dt_util.now",
+                return_value=now,
+            ),
+            self.assertLogs("custom_components.frankenergy.api", level="DEBUG") as logs,
+        ):
+            await api.get_data()
+
+        raw = [line for line in logs.output if "Raw Frank Energy reading" in line]
+        self.assertEqual(len(raw), 3)
+        for line, day in zip(raw, (27, 28, 29), strict=True):
+            self.assertIn(f'"extraField": "marker-2026-11-{day}"', line)
+        log_output = "\n".join(logs.output)
+        self.assertIn("'accountNumber'", log_output)
+        self.assertIn("{'isComplete': False}", log_output)
+        self.assertNotIn("secret-account", log_output)
+        self.assertNotIn("secret-access-token", log_output)
+
     async def test_invalid_usage_response_raises(self):
         """Reject successful HTTP responses with an invalid JSON shape."""
         api = FrankEnergyApi("user@example.com", "password")
