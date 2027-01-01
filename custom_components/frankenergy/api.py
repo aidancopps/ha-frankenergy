@@ -18,7 +18,9 @@ _LOGGER = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 _TOKEN_REFRESH_MARGIN = timedelta(minutes=5).total_seconds()
-_USAGE_REQUEST_WINDOW = timedelta(days=1)
+_COPIED_DAY_PERIOD = timedelta(days=3)
+_EMPTY_READING_TYPE = "empty"
+_MIN_HOURS_IN_DAY = 23
 _RAW_USAGE_LOG_PERIOD = timedelta(days=3)
 
 
@@ -35,15 +37,52 @@ class FrankEnergyApiError(FrankEnergyError):
 
 
 def _iter_date_windows(start: date, end: date) -> Iterator[tuple[date, date]]:
-    """Yield date-only API windows with a shared boundary between windows."""
-    chunk_start = start
-    while chunk_start < end:
-        chunk_end = min(
-            chunk_start + _USAGE_REQUEST_WINDOW,
-            end,
+    """Yield a window for each date, including the last.
+
+    The provider's website requests one day by sending it as both the start and
+    end date.
+    """
+    day = start
+    while day <= end:
+        yield day, day
+        day += timedelta(days=1)
+
+
+def _hold_back_copied_days(
+    usage: list[dict[str, Any]], today: date
+) -> list[dict[str, Any]]:
+    """Remove the newest days while they exactly repeat an earlier day.
+
+    The provider can fill a day it has no meter data for with a copy of an
+    earlier day, labelled as actual usage.
+    """
+    days: dict[date, list[dict[str, Any]]] = {}
+    for entry in usage:
+        day = datetime.fromisoformat(entry["startDate"]).date()
+        days.setdefault(day, []).append(entry)
+    readings = {day: [entry["kw"] for entry in days[day]] for day in sorted(days)}
+
+    while readings:
+        newest = max(readings)
+        values = readings.pop(newest)
+        # A flat day, such as one without any usage, can genuinely repeat.
+        if (
+            newest <= today - _COPIED_DAY_PERIOD
+            or len(values) < _MIN_HOURS_IN_DAY
+            or len(set(values)) == 1
+        ):
+            break
+        source = next((day for day, kw in readings.items() if kw == values), None)
+        if source is None:
+            break
+        _LOGGER.debug(
+            "Holding back Frank Energy usage for %s because it is a copy of %s",
+            newest,
+            source,
         )
-        yield chunk_start, chunk_end
-        chunk_start = chunk_end
+        del days[newest]
+
+    return [entry for day in sorted(days) for entry in days[day]]
 
 
 def _log_raw_usage(
@@ -51,17 +90,20 @@ def _log_raw_usage(
 ) -> None:
     """Log complete usage readings to show how provisional data is marked.
 
-    Response-level values are omitted, other than flags, because they may
-    identify the account.
+    Most response-level values are omitted because they may identify the
+    account.
     """
     if not _LOGGER.isEnabledFor(logging.DEBUG):
         return
     _LOGGER.debug(
-        "Raw Frank Energy response for window %s through %s: fields %s; flags %s",
+        "Raw Frank Energy response for window %s through %s: fields %s; flags %s; "
+        "readType %s; nextPageDate %s",
         start,
         end,
         sorted(data),
         {key: value for key, value in data.items() if isinstance(value, bool)},
+        data.get("readType"),
+        data.get("nextPageDate"),
     )
     for entry in usage:
         _LOGGER.debug(
@@ -444,6 +486,7 @@ class FrankEnergyApi:
         usage_by_start: dict[str, dict[str, Any]] = {}
         first_response: dict[str, Any] | None = None
         returned_record_count = 0
+        empty_record_count = 0
         request_count = 0
 
         jar = aiohttp.CookieJar(quote_cookie=False)
@@ -493,6 +536,9 @@ class FrankEnergyApi:
                         raise FrankEnergyApiError(
                             "Frank Energy returned an invalid usage entry"
                         )
+                    if entry.get("type") == _EMPTY_READING_TYPE:
+                        empty_record_count += 1
+                        continue
                     start_date = entry.get("startDate")
                     try:
                         parsed_start = (
@@ -548,9 +594,16 @@ class FrankEnergyApi:
             _LOGGER.debug("Frank Energy usage request completed without any windows")
             return {"usage": []}
 
-        first_response["usage"] = sorted(
-            usage_by_start.values(),
-            key=lambda entry: datetime.fromisoformat(entry["startDate"]),
+        if empty_record_count:
+            _LOGGER.debug(
+                "Skipped %d empty Frank Energy usage records", empty_record_count
+            )
+        first_response["usage"] = _hold_back_copied_days(
+            sorted(
+                usage_by_start.values(),
+                key=lambda entry: datetime.fromisoformat(entry["startDate"]),
+            ),
+            request_end,
         )
         if first_response["usage"]:
             first_start = first_response["usage"][0]["startDate"]
@@ -561,7 +614,7 @@ class FrankEnergyApi:
                 len(first_response["usage"]),
                 first_start,
                 last_start,
-                returned_record_count - len(first_response["usage"]),
+                returned_record_count - empty_record_count - len(usage_by_start),
                 request_count,
             )
         else:
