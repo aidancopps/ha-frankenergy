@@ -28,7 +28,22 @@ Copy all files in the *custom_components/frankenergy* folder to your Home Assist
 
 ## Known issues
 
-None
+- The newest day can show a copy of an earlier day's usage and cost until Frank
+  Energy has the real meter data
+  ([#169](https://github.com/aidancopps/ha-frankenergy/issues/169)).
+
+## Debug logging
+
+Add this to `configuration.yaml` and restart Home Assistant:
+
+```yaml
+logger:
+  logs:
+    custom_components.frankenergy: debug
+```
+
+Complete usage readings are logged for the three newest days requested. Check
+them for account or meter numbers before sharing.
 
 ## Acknowledgements
 
