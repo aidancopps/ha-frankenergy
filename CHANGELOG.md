@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## v3.0.0 (2026-11-30)
+
+### Breaking change
+
+- The cost statistic now reports NZD instead of the previously incorrect kWh
+  unit. Review existing Energy Dashboard cost configuration.
+
+### Improvements
+
+- Import 30 days of hourly usage via daily requests to Frank Energy's current API.
+- Add credential validation/reauthentication, a latest-hour sensor, and safe debug
+  diagnostics.
+
 
 ## v1.6.0 (2025-03-10)
 

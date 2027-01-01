@@ -1,0 +1,30 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Frank Energy",
+        "description": "Enter your Frank Energy account credentials.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Frank Energy",
+        "description": "Enter your current Frank Energy account credentials.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "The email or password was rejected.",
+      "cannot_connect": "Unable to connect to Frank Energy.",
+      "unknown": "An unexpected error occurred while validating the account."
+    },
+    "abort": {
+      "reauth_successful": "Frank Energy was reauthenticated."
+    }
+  }
+}

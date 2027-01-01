@@ -1,41 +1,35 @@
-"""Support for Frank Energy sensors."""
+"""Support for Frank Energy."""
 
-import logging
-
-from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN, PLATFORMS
 from .api import FrankEnergyApi
-
-_LOGGER = logging.getLogger(__name__)
+from .const import DOMAIN, PLATFORMS
+from .coordinator import FrankEnergyDataUpdateCoordinator
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up from a config entry."""
-    email = entry.data.get("email")
-    password = entry.data.get("password")
+    """Set up Frank Energy from a config entry."""
+    api = FrankEnergyApi(
+        entry.data[CONF_EMAIL],
+        entry.data[CONF_PASSWORD],
+    )
+    coordinator = FrankEnergyDataUpdateCoordinator(hass, entry, api)
+    await coordinator.async_config_entry_first_refresh()
 
-    api = FrankEnergyApi(email, password)
-
-    await api.get_refresh_token()
-
-    if DOMAIN not in hass.data:
-        hass.data[DOMAIN] = {}
-
-    hass.data[DOMAIN]["api"] = api
-
-    await hass.config_entries.async_forward_entry_setups(entry, ["sensor"])
-
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload a config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    """Unload a Frank Energy config entry."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
 
-
-async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload config entry."""
-    await async_unload_entry(hass, entry)
-    await async_setup_entry(hass, entry)
+    entries = hass.data.get(DOMAIN, {})
+    entries.pop(entry.entry_id, None)
+    if not entries:
+        hass.data.pop(DOMAIN, None)
+    return True
