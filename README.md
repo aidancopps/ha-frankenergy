@@ -28,8 +28,9 @@ Copy all files in the *custom_components/frankenergy* folder to your Home Assist
 
 ## Known issues
 
-- The newest day can show a copy of an earlier day's usage and cost until Frank
-  Energy has the real meter data
+- Frank Energy can return a copy of an earlier day's usage until it has the real
+  meter data. The newest days are held back while they exactly match an earlier
+  day, so recent usage can take a few days to appear
   ([#169](https://github.com/aidancopps/ha-frankenergy/issues/169)).
 
 ## Debug logging

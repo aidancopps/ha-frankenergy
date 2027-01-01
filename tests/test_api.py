@@ -9,6 +9,7 @@ from custom_components.frankenergy.api import (
     FrankEnergyApiError,
     FrankEnergyAuthenticationError,
     _get_auth_code,
+    _hold_back_copied_days,
     _iter_date_windows,
 )
 
@@ -62,15 +63,47 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FrankEnergyAuthenticationError):
             _get_auth_code("eol://oauth/redirect")
 
-    def test_date_windows_are_single_day_and_share_boundaries(self):
-        """Request each provider date individually with shared boundaries."""
+    def test_date_windows_request_each_day_like_the_website(self):
+        """Send each date, including the last, as both the start and end."""
         windows = list(_iter_date_windows(date(2026, 10, 31), date(2026, 11, 30)))
 
-        self.assertEqual(len(windows), 30)
-        self.assertTrue(all((end - start).days == 1 for start, end in windows))
-        self.assertTrue(
-            all(windows[index][1] == windows[index + 1][0] for index in range(29))
-        )
+        self.assertEqual(len(windows), 31)
+        self.assertTrue(all(start == end for start, end in windows))
+        self.assertEqual(windows[0][0], date(2026, 10, 31))
+        self.assertEqual(windows[-1][0], date(2026, 11, 30))
+
+    def test_copied_newest_days_are_held_back(self):
+        """Remove only recent full days that repeat an earlier day."""
+        varied = [round(0.07 + hour / 100, 2) for hour in range(24)]
+        other = [*varied[:-1], 9.0]
+        flat = [0.0] * 24
+
+        def days_kept(*days, today=date(2027, 1, 2), last=date(2027, 1, 1)):
+            usage = [
+                {
+                    "startDate": f"{day.isoformat()}T{hour:02}:00:00+13:00",
+                    "kw": kw,
+                }
+                for index, values in enumerate(days)
+                for day in [last - timedelta(days=len(days) - 1 - index)]
+                for hour, kw in enumerate(values)
+            ]
+            kept = _hold_back_copied_days(usage, today)
+            self.assertEqual(kept, usage[: len(kept)])
+            return len({entry["startDate"][:10] for entry in kept})
+
+        with self.assertLogs(
+            "custom_components.frankenergy.api", level="DEBUG"
+        ) as logs:
+            self.assertEqual(days_kept(varied, other, varied), 2)
+        self.assertIn("2027-01-01 because it is a copy of 2026-12-30", logs.output[0])
+        self.assertEqual(days_kept(varied, other, varied, other), 2)
+        self.assertEqual(days_kept(varied, other), 2)
+        self.assertEqual(days_kept(varied, varied, other), 3)
+        self.assertEqual(days_kept(flat, flat), 2)
+        self.assertEqual(days_kept(varied, varied[:10]), 2)
+        self.assertEqual(days_kept(varied, varied, today=date(2027, 1, 4)), 2)
+        self.assertEqual(days_kept(), 0)
 
     async def test_refresh_token_rejection_raises(self):
         """Do not continue after the provider rejects a refresh token."""
@@ -163,7 +196,7 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
             _FakeResponse({"usage": [earlier]}),
             _FakeResponse({"usage": [middle]}),
             _FakeResponse({"usage": [first, duplicate]}),
-            *[_FakeResponse({"usage": []}) for _ in range(27)],
+            *[_FakeResponse({"usage": []}) for _ in range(28)],
         ]
         session = _FakeSession(responses)
 
@@ -184,9 +217,9 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Fetching Frank Energy hourly usage for 2026-10-31", log_output)
         self.assertIn("data timestamps span 2026-11-01T00:00:00+13:00", log_output)
         self.assertIn("3 unique records spanning", log_output)
-        self.assertIn("1 overlapping records across 30 requests", log_output)
+        self.assertIn("1 overlapping records across 31 requests", log_output)
         self.assertNotIn("secret-access-token", log_output)
-        self.assertEqual(len(session.calls), 30)
+        self.assertEqual(len(session.calls), 31)
         self.assertEqual(
             [entry["startDate"] for entry in result["usage"]],
             [
@@ -209,7 +242,7 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
                     date.fromisoformat(call[1]["json"]["endDate"])
                     - date.fromisoformat(call[1]["json"]["startDate"])
                 ).days
-                == 1
+                == 0
                 for call in session.calls
             )
         )
@@ -225,6 +258,8 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "accountNumber": "secret-account",
                     "isComplete": False,
+                    "readType": "actual",
+                    "nextPageDate": "2026-11-29",
                     "usage": [
                         {
                             "startDate": f"{start.isoformat()}T00:00:00+13:00",
@@ -253,13 +288,52 @@ class FrankEnergyApiTests(unittest.IsolatedAsyncioTestCase):
 
         raw = [line for line in logs.output if "Raw Frank Energy reading" in line]
         self.assertEqual(len(raw), 3)
-        for line, day in zip(raw, (27, 28, 29), strict=True):
+        for line, day in zip(raw, (28, 29, 30), strict=True):
             self.assertIn(f'"extraField": "marker-2026-11-{day}"', line)
         log_output = "\n".join(logs.output)
         self.assertIn("'accountNumber'", log_output)
         self.assertIn("{'isComplete': False}", log_output)
+        self.assertIn("readType actual; nextPageDate 2026-11-29", log_output)
         self.assertNotIn("secret-account", log_output)
         self.assertNotIn("secret-access-token", log_output)
+
+    async def test_empty_readings_are_skipped(self):
+        """Ignore empty readings but keep other types, such as free usage."""
+        api = FrankEnergyApi("user@example.com", "password")
+        api._async_ensure_access_token = AsyncMock()
+        free = {
+            "startDate": "2026-11-29T00:00:00+13:00",
+            "kw": 1.0,
+            "costNZD": 0.0,
+            "type": "powerShout",
+        }
+        empty = {
+            "startDate": "2026-11-30T00:00:00+13:00",
+            "kw": None,
+            "costNZD": None,
+            "type": "empty",
+        }
+        responses = [
+            *[_FakeResponse({"usage": []}) for _ in range(29)],
+            _FakeResponse({"usage": [free]}),
+            _FakeResponse({"usage": [empty]}),
+        ]
+
+        with (
+            patch(
+                "custom_components.frankenergy.api.aiohttp.ClientSession",
+                return_value=_FakeSession(responses),
+            ),
+            patch(
+                "custom_components.frankenergy.api.dt_util.now",
+                return_value=datetime(
+                    2026, 11, 30, 12, tzinfo=timezone(timedelta(hours=13))
+                ),
+            ),
+        ):
+            result = await api.get_data()
+
+        self.assertEqual(result["usage"], [free])
 
     async def test_invalid_usage_response_raises(self):
         """Reject successful HTTP responses with an invalid JSON shape."""
